@@ -108,6 +108,10 @@ import com.kernel.ai.core.skills.slot.SlotFillResult
 import com.kernel.ai.core.skills.slot.SlotFillerManager
 import com.kernel.ai.core.skills.slot.SlotValidationRegistry
 import com.kernel.ai.core.skills.slot.isSlotCancelReply
+import com.kernel.ai.core.skills.slot.isHerePlaceReply
+import com.kernel.ai.core.skills.slot.isPlaceCancelReply
+import com.kernel.ai.core.skills.slot.isPlaceSlot
+import com.kernel.ai.core.skills.slot.placeReplyRunsOtherCommand
 import com.kernel.ai.core.skills.slot.nextMissCount
 import com.kernel.ai.core.skills.slot.withRetryApology
 import com.kernel.ai.core.skills.mealplan.MealPlannerSuggestion
@@ -313,6 +317,7 @@ class ChatViewModel @Inject constructor(
     private val slotFillerManager: SlotFillerManager,
     private val placeDidYouMeanSuggester: PlaceDidYouMeanSuggester? = null,
     private val placeQuestionOffers: PlaceQuestionOffers? = null,
+    private val savedNameCheck: com.kernel.ai.core.skills.natives.SavedNameCheck,
     /** #2581 — the memory a forget_memory question is waiting on; a yes to it routes to confirm_forget_memory. */
     private val forgetMemoryPending: ForgetMemoryPending? = null,
     private val slotValidationRegistry: SlotValidationRegistry,
@@ -496,7 +501,7 @@ class ChatViewModel @Inject constructor(
                     if (skill != null) {
                         val callParams = mapOf("intent_name" to pendingConfirmation.intentName) +
                             pendingConfirmation.params
-                        if (!validateBeforeDispatch(pendingConfirmation.intentName, callParams, convId)) {
+                        if (!validateBeforeDispatch(pendingConfirmation.intentName, callParams, convId, recoveryOrigin = true)) {
                             Log.d("KernelAI", "RecoveryConfirmation: slot_validation_blocked intent=${pendingConfirmation.intentName}")
                             return FastPath.Handled
                         }
@@ -3834,6 +3839,8 @@ class ChatViewModel @Inject constructor(
                                 runIntent to (mapOf("intent_name" to fillResult.intentName) + slotParams)
                             }
                         }
+                        // #2965: a completed slot fill is validated before it runs, as every other dispatch is. A rejected value re-asks.
+                        if (!validateBeforeDispatch(fillResult.intentName, callParams, convId, recoveryOrigin = isRecoveryFill)) return true
                         if (skill != null) {
                             val skillResult = SkillOutcomeEvents.execute(skill, callParams, IntentRoute.SLOT_FILL)
                             when (skillResult) {
@@ -3870,6 +3877,17 @@ class ChatViewModel @Inject constructor(
                     is SlotFillResult.Abandoned -> {
                         // #2413: the cap ended the question on a non-answer. The message is handled as a normal turn below.
                         return false
+                    }
+                }
+            }
+            // #2979: a destination or weather place question takes the reply's own value ("navigate to Taupo" is "Taupo"),
+            // or is dropped for a reply that is another command ("set a timer for 5 minutes" runs as a timer).
+            if (!safeRunIntentTest && !isSlotCancelReply(text) && !isPlaceCancelReply(text)) {
+                slotFillerManager.pendingRequestFor(convId)?.takeIf { isPlaceSlot(it.missingSlot.name) }?.let { open ->
+                    val route = quickIntentRouter.route(text)
+                    if (placeReplyRunsOtherCommand(text, route, open.intentName, open.missingSlot.name, savedNameCheck)) {
+                        Log.d("KernelAI", "SlotPlace: question dropped for another command intent=${open.intentName}")
+                        slotFillerManager.dropPending(convId)
                     }
                 }
             }
@@ -7229,6 +7247,10 @@ class ChatViewModel @Inject constructor(
         }
         // The check validateBeforeDispatch makes, without its bubble: the failure message becomes this clause's bubble.
         slotValidationRegistry.validateParams(intent.intentName, callParams)?.let {
+            // #2965: a validator's rejected value opens its contract question, and the run stops there as for a slot ask.
+            quickIntentRouter.pendingSlotFor(intent.intentName, callParams - "intent_name")?.let { request ->
+                return askClauseSlot(convId, request)
+            }
             return ClauseOutcome.Failed(
                 intent.intentName,
                 it.errorMessage ?: "Sorry, I didn't understand that value. Please try again.",
@@ -7625,11 +7647,14 @@ class ChatViewModel @Inject constructor(
      *
      * This is the shared guard for ALL dispatch paths — direct intent matches,
      * recovery-origin dispatches, and anaphoric references.
+     *
+     * #2965: the validator's question opens its slot, so the next message answers it instead of going to the model.
      */
     private suspend fun validateBeforeDispatch(
         intentName: String,
         params: Map<String, String>,
         convId: String,
+        recoveryOrigin: Boolean = false,
     ): Boolean {
         val effectiveIntent = if (intentName == "run_intent") {
             params["intent_name"] ?: intentName
@@ -7642,10 +7667,31 @@ class ChatViewModel @Inject constructor(
             val message = invalidResult.errorMessage
                 ?: "Sorry, I didn't understand that value. Please try again."
             Log.d("KernelAI", "SlotValidation: blocked $effectiveIntent — $message")
+            openValidatorSlot(convId, effectiveIntent, params, recoveryOrigin)
             appendAssistantMessage(convId, message, shouldIndex = false)
             return false
         }
         return true
+    }
+
+    /**
+     * #2965: opens the slot question for a value a validator rejected, with the intent's other params kept. Only the
+     * contract decides the question ([QuickIntentRouter.pendingSlotFor]); a slot with no contract opens nothing, as
+     * before. A recovery-origin dispatch keeps its recovery flag, so a high-risk completion still asks first.
+     */
+    private fun openValidatorSlot(
+        convId: String,
+        intentName: String,
+        params: Map<String, String>,
+        recoveryOrigin: Boolean,
+    ) {
+        // #2979: the retry cap ended a question on this reply. The reply is still handled as a turn, but its refusal does not reopen it.
+        if (slotFillerManager.takeCapEnded(convId)) return
+        val request = quickIntentRouter.pendingSlotFor(intentName, params - "intent_name") ?: return
+        Log.d("KernelAI", "SlotValidation: $intentName opens ${request.missingSlot.name} question")
+        reaskEchoPrompt = null
+        if (recoveryOrigin) slotFillerManager.markRecovery(convId)
+        slotFillerManager.startSlotFill(convId, request.copy(isRecovery = recoveryOrigin))
     }
 }
 
