@@ -114,7 +114,7 @@ import java.time.ZoneId
         FavouriteShortcutEntity::class,
         RecentShortcutEntity::class,
     ],
-    version = 62,
+    version = 64,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 3, to = 4),
@@ -1085,6 +1085,20 @@ abstract class KernelDatabase : RoomDatabase() {
         val MIGRATION_61_62 = object : Migration(61, 62) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE `messages` ADD COLUMN `engine_content` TEXT DEFAULT NULL")
+            }
+        }
+
+        /** #2939: a forgotten or forget-command message is kept visible but never indexed, distilled or replayed. */
+        val MIGRATION_62_63 = object : Migration(62, 63) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `forget_state` TEXT DEFAULT NULL")
+            }
+        }
+
+        /** #2880: native tokens of an exchange, on its reply. Existing rows keep null and are costed from their text. */
+        val MIGRATION_63_64 = object : Migration(63, 64) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `exchange_tokens` INTEGER DEFAULT NULL")
             }
         }
     }
