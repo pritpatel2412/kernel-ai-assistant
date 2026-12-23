@@ -708,14 +708,14 @@ class ChatViewModelQuickIntentRouterTest : ChatViewModelTestFixture() {
         assertTrue(engineReady.value)
         coVerify(exactly = 0) { userProfileRepository.get() }
         coVerify(exactly = 0) { conversationRepository.getMessagesOnce(any()) }
-        coVerify(exactly = 0) { ragRepository.getRelevantContext(any(), any(), any()) }
+        coVerify(exactly = 0) { ragRepository.getRelevantContext(any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) {
             mealPlanSessionRepository.hasActiveSessionForConversation(any())
         }
         coVerify(exactly = 0) { ragRepository.indexMessage(any(), any(), any()) }
         coVerify(exactly = 0) { conversationRepository.renameConversation(any(), any()) }
         coVerify(exactly = 0) {
-            conversationRepository.addMessage(any(), any(), any(), any(), any())
+            conversationRepository.addMessage(any(), any(), any(), any(), any(), any())
         }
 
         val safeSystemPrompt = systemPrompts.last()
@@ -730,7 +730,7 @@ class ChatViewModelQuickIntentRouterTest : ChatViewModelTestFixture() {
         assertTrue(chatText.contains("12:00"))
         viewModelStore.clear()
         coVerify(exactly = 0) {
-            conversationRepository.addMessage(any(), any(), any(), any(), any())
+            conversationRepository.addMessage(any(), any(), any(), any(), any(), any())
         }
         coVerify(exactly = 0) { mealPlanSessionRepository.hasAnySessionForConversation(any()) }
         coVerify(exactly = 0) { episodicDistillationUseCase.distil(any(), any()) }
@@ -1151,10 +1151,10 @@ class ChatViewModelQuickIntentRouterTest : ChatViewModelTestFixture() {
         advanceUntilIdle()
 
         coVerify(atLeast = 1) {
-            ragRepository.getRelevantContext(query = FramedTurnGate.handOffText(framedFallThrough), conversationId = any(), maxTokens = any())
+            ragRepository.getRelevantContext(query = FramedTurnGate.handOffText(framedFallThrough), conversationId = any(), excludeMessageIds = any(), maxTokens = any())
         }
         coVerify(exactly = 0) {
-            ragRepository.getRelevantContext(query = framedInput, conversationId = any(), maxTokens = any())
+            ragRepository.getRelevantContext(query = framedInput, conversationId = any(), excludeMessageIds = any(), maxTokens = any())
         }
     }
 
