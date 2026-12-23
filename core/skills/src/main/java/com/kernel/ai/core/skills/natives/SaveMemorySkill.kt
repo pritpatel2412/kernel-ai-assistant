@@ -19,6 +19,21 @@ import javax.inject.Singleton
 private const val TAG = "KernelAI"
 
 /**
+ * Shown when the model's text is not supported by the user's own words (#2452). It must never read as a save. The wording also
+ * passes the chat's checks for false claims ("saved that", "I'll save it"), which would otherwise replace the reply.
+ */
+const val SAVE_NOT_SUPPORTED =
+    "That isn't saved, because I couldn't match it to what you've said in this chat. " +
+        "Tell me the whole fact in one message so I can save it."
+
+/** The same, when another memory was saved in the turn. */
+const val REST_NOT_SUPPORTED =
+    "The rest isn't saved, because I couldn't match it to what you've said in this chat. " +
+        "Tell me the whole fact in one message so I can save it."
+
+private const val SAVE_NOT_SUPPORTED_DETAIL = "Nothing was saved: the text is not supported by the user's messages in this chat."
+
+/**
  * Skill that saves an important fact or preference to the user's long-term core memory.
  * Embeds the content synchronously so the vector is immediately available for search.
  */
@@ -28,6 +43,7 @@ class SaveMemorySkill @Inject constructor(
     private val embeddingEngine: EmbeddingEngine,
     private val userProfileRepository: UserProfileRepository,
     private val nativeIntentHandler: NativeIntentHandler,
+    private val savedMemoryCheck: SavedMemoryCheck,
 ) : Skill {
 
     /** #2516 — one router for the dictated-list guard, created on first use (the router holds no mutable state). */
@@ -84,12 +100,32 @@ any other named list — use run_intent with add_to_list (single item) or
 bulk_add_to_list (two or more items) for that instead.
     """.trimIndent()
 
+    /**
+     * True when the check refuses [modelContent], so that the tool set can answer the model without ending the turn (#2452). A text that
+     * [execute] answers with a question or adds to a list is not refused.
+     */
+    suspend fun refuses(modelContent: String, conversationId: String?): Boolean = withContext(Dispatchers.IO) {
+        val userName = userProfileRepository.getName()
+        val content = factToSave(modelContent, conversationId, userName)
+        clarificationPromptForSaveMemory(content, userName) == null &&
+            dictatedListIntent(listRouter, content, userName) == null &&
+            savedMemoryCheck.verdict(normaliseSaveContent(content, userName), conversationId, userName) != SavedMemoryVerdict.SUPPORTED
+    }
+
+    /** The fact in the model's text, or the user's own statement before "save that". Empty when there is neither, so Jandal asks (#3103). */
+    private suspend fun factToSave(modelContent: String, conversationId: String?, userName: String?): String {
+        val reading = SaveThat.read(modelContent, userName)
+        if (!reading.mayUseStatement) return reading.text
+        return savedMemoryCheck.statementBeforeSaveThat(conversationId)?.takeIf(reading::fits) ?: reading.text
+    }
+
     override suspend fun execute(call: SkillCall): SkillResult {
-        val rawContent = call.arguments["content"]
+        val givenContent = call.arguments["content"]
             ?: return SkillResult.Failure(name, "Missing 'content' argument")
         return withContext(Dispatchers.IO) {
             try {
                 val userName = userProfileRepository.getName()
+                val rawContent = if (call.route == IntentRoute.LLM_TOOL) factToSave(givenContent, call.conversationId, userName) else givenContent
                 clarificationPromptForSaveMemory(rawContent, userName)?.let { prompt ->
                     return@withContext SkillResult.DirectReply(prompt)
                 }
@@ -108,8 +144,14 @@ bulk_add_to_list (two or more items) for that instead.
                 // Defense-in-depth: normalise first-person pronouns even if E4B didn't convert
                 // them (e.g. "my mum's name is Susan" → "Nick's mum's name is Susan").
                 val content = normaliseSaveContent(rawContent, userName)
-                if (content != rawContent) {
-                    Log.d(TAG, "SaveMemorySkill: normalised content from \"${rawContent.take(60)}\" to \"${content.take(60)}\"")
+                // #2452 — text the model chose must rest on what the user said in this chat. The user's own "remember that ..."
+                // takes the router's path and is not checked.
+                if (call.route == IntentRoute.LLM_TOOL && !call.alreadyChecked) {
+                    val verdict = savedMemoryCheck.verdict(content, call.conversationId, userName)
+                    if (verdict != SavedMemoryVerdict.SUPPORTED) {
+                        Log.i(TAG, "SaveMemorySkill: not saved, verdict=$verdict")
+                        return@withContext SkillResult.Failure(name, SAVE_NOT_SUPPORTED, technicalDetail = SAVE_NOT_SUPPORTED_DETAIL)
+                    }
                 }
                 val vector = embeddingEngine.embedDocument(content).takeIf { it.isNotEmpty() }
                 if (vector == null) {
@@ -120,11 +162,11 @@ bulk_add_to_list (two or more items) for that instead.
                     source = "agent",
                     embeddingVector = vector ?: floatArrayOf(),
                 )
-                Log.d(TAG, "SaveMemorySkill: stored core memory — '${content.take(60)}'")
+                Log.d(TAG, "SaveMemorySkill: stored core memory (len=${content.length})")
                 // Success: action result — LLM narration appropriate
                 SkillResult.Success("✓ Saved: \"${content.take(100)}\".")
             } catch (e: Exception) {
-                Log.e(TAG, "SaveMemorySkill failed", e)
+                Log.e(TAG, "SaveMemorySkill failed: ${e.javaClass.simpleName}")
                 SkillResult.Failure(name, e.message ?: "Failed to save memory")
             }
         }
