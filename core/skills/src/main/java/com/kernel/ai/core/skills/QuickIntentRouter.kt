@@ -31,7 +31,7 @@ private const val WRITTEN_TENS_COMPOUND = """(?:$WRITTEN_TENS)(?:[\s-]+(?:$WRITT
 internal const val WRITTEN_TEENS = "eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen"
 
 /** A written-out set_timer amount: compounds first, so "forty five" is not cut to "forty". */
-private const val WRITTEN_AMOUNT = """(?:$WRITTEN_TENS_COMPOUND|$WRITTEN_TEENS|ten|$WRITTEN_UNITS|an?)"""
+internal const val WRITTEN_AMOUNT = """(?:$WRITTEN_TENS_COMPOUND|$WRITTEN_TEENS|ten|$WRITTEN_UNITS|an?)"""
 
 /**
  * A listed room after "the light": "in/at/inside/outside the|my|our <room>". Only these rooms count, so "in the tent",
@@ -6083,7 +6083,33 @@ class QuickIntentRouter(
     fun route(rawInput: String): RouteResult {
         // #2831: a space before the final punctuation is removed here, once, for every route below. Slot values then lose
         // their trailing punctuation at the exit (see withoutSlotPunctuation); dictated payloads keep theirs.
-        val input = RouterLeads.stripSpaceBeforeFinalPunctuation(rawInput)
+        val original = RouterLeads.stripSpaceBeforeFinalPunctuation(rawInput)
+        val own = routeStripped(original)
+        // #2999: "half 5" in the time position of a reminder or alarm routes as "5:30". The user's own sentence routes first.
+        // The rewrite is used only when the own sentence is a fall-through, or a reminder or alarm still missing its time
+        // (same intent), and the rewrite gives that reminder or alarm with its time. Otherwise the own sentence routes as before.
+        val input = ReminderHalfHour.asClock(original)
+        if (input == original) return own
+        val rewritten = routeStripped(input) as? RouteResult.RegexMatch ?: return own
+        if (rewritten.intent.intentName !in REMINDER_INTENTS || "time" !in rewritten.intent.params) return own
+        return when (own) {
+            is RouteResult.NeedsSlot ->
+                if (own.intent.intentName == rewritten.intent.intentName) rewritten else own
+            // The own sentence already has a time. A leading rewrite with the same intent and the same time keeps the user's
+            // words ("remind me at half 5 go to the gym": the own route drops "go to").
+            is RouteResult.RegexMatch -> {
+                val sameTimedReminder = own.intent.intentName == rewritten.intent.intentName &&
+                    own.intent.params["time"] == rewritten.intent.params["time"]
+                if (sameTimedReminder) rewritten else own
+            }
+            is RouteResult.ClassifierMatch -> own
+            else -> rewritten
+        }
+    }
+
+    private val REMINDER_INTENTS = setOf("add_reminder", "set_alarm")
+
+    private fun routeStripped(input: String): RouteResult {
         // #2736 round 3: a turn with a dated alarm in any clause falls through whole. Only some clauses are never run.
         if (alarmWithDateFallsThrough(input) || RouterClauses.split(input).any { alarmWithDateFallsThrough(it) }) {
             return emergencyCallFirst(input, RouteResult.FallThrough(input = input))
@@ -7181,22 +7207,17 @@ class QuickIntentRouter(
         val params = linkedMapOf<String, String>()
         payload?.let { params["item"] = if (verbatimItem) it else normalizeReminderItem(it) }
         if (relative is RouterFrames.RelativeWhen.Minutes) {
-            val now = clock()
-            val target = now.plusMinutes(relative.minutes.toLong())
-            val day = if (target.toLocalDate() != now.toLocalDate()) "tomorrow" else null
+            // The shared reading (#2982): real elapsed time in the phone's zone, rounded to the nearest minute (#2982 review).
+            val at = RouterFrames.relativeClockOf(clock(), relative.minutes)
+            val day = at.day.takeIf { it != "today" }
             day?.let { params["day"] = it }
-            params.putAll(reminderTimeParams(amPmClock(target.hour, target.minute), day, clause))
+            params.putAll(reminderTimeParams(at.clock, day, clause))
         }
         val intent = MatchedIntent(intentName = "add_reminder", params = params)
         val missing = missingRequiredSlot(slotContract("add_reminder"), params)
         return if (missing != null) RouteResult.NeedsSlot(intent, missing) else RouteResult.RegexMatch(intent)
     }
 
-    /** A 24-hour clock as "7:05 am" or "12:05 pm", so the reading keeps the hour the clock shows (#2694). */
-    private fun amPmClock(hour: Int, minute: Int): String {
-        val hour12 = if (hour % 12 == 0) 12 else hour % 12
-        return "%d:%02d %s".format(hour12, minute, if (hour < 12) "am" else "pm")
-    }
 
     /**
      * Frames 6, 6b and 7 (ADR 0023, #2636). Frame 6 stores S verbatim. Frame 6b ("don't forget <noun phrase>") is a
