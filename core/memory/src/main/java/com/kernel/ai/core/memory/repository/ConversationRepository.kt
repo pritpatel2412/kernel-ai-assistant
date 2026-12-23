@@ -72,7 +72,9 @@ class ConversationRepository @Inject constructor(
         content: String,
         thinkingText: String? = null,
         toolCallJson: String? = null,
-    ): String = insertMessage(UUID.randomUUID().toString(), conversationId, role, content, thinkingText, toolCallJson)
+        /** The id the chat shows for this message, so the store and the screen agree (#2939). */
+        messageId: String = UUID.randomUUID().toString(),
+    ): String = insertMessage(messageId, conversationId, role, content, thinkingText, toolCallJson)
 
     private suspend fun insertMessage(
         id: String,
@@ -97,6 +99,44 @@ class ConversationRepository @Inject constructor(
         conversationDao.touchUpdatedAt(conversationId, now)
         return id
     }
+
+    /**
+     * Marks messages as forget commands (#2939), when the forget flow handled their turn. Their embedding rows go in the
+     * same transaction, so a message indexed before it was marked loses its row. Its vector is dropped after the commit.
+     */
+    suspend fun markForgetCommand(messageIds: List<String>) = mark(messageIds, ForgetState.COMMAND)
+
+    /** See [ForgetState.forgets]: read when a turn starts, and given to [markIfForgotSince] when its reply is saved. */
+    fun forgetCount(): Long = ForgetState.forgets()
+
+    /**
+     * Marks the saved reply [messageId] as forgotten when a forget runs now, or ran since its turn began at [forgetCountAtStart]
+     * (#3050). That forget could not see the reply, and the model wrote it from what it knew before. Returns true when it
+     * marked. Call it after the save and before indexing: a forget is then either in the count or finds the saved reply.
+     */
+    suspend fun markIfForgotSince(messageId: String, forgetCountAtStart: Long): Boolean {
+        if (!ForgetState.forgotSince(forgetCountAtStart)) return false
+        mark(listOf(messageId), ForgetState.FORGOTTEN)
+        return true
+    }
+
+    private suspend fun mark(messageIds: List<String>, state: String) = withContext(NonCancellable) {
+        val ids = messageIds.distinct()
+        if (ids.isEmpty()) return@withContext
+        val rowIds = db.withTransaction {
+            val rows = embeddingDao.getRowIdsForMessages(ids)
+            embeddingDao.deleteForMessages(ids)
+            messageDao.markForgetState(ids, state)
+            rows
+        }
+        ForgetState.changed()
+        rowIds.forEach { rowId ->
+            runCatching { vectorStore.delete(EmbeddingIndexMigration.MESSAGE_TABLE, rowId) }
+        }
+    }
+
+    /** See [ForgetState.version]: changes when any chat's forget marks change in this process (#2939). */
+    fun forgetMarkVersion(): Long = ForgetState.version()
 
     /**
      * Saves a user message under [userMsgId] and marks its reply in flight, in one transaction (#2389). The caller
