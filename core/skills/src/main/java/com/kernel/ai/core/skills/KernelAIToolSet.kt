@@ -530,6 +530,9 @@ class KernelAIToolSet @Inject constructor(
 
     fun wasToolCalled(): Boolean = toolCalledInThisTurn
 
+    /** The model searched the memory in this turn, so its answer repeats what is stored (#3050). */
+    fun searchedMemoryInTurn(): Boolean = "search_memory" in turnToolNames
+
     /**
      * True when the last terminal result executed nothing: an unknown-intent hint (#2424) or a refused open_app
      * Settings after a hint (#2463). No device action ran for it, so the turn is not reported as an action that ran.
@@ -542,6 +545,12 @@ class KernelAIToolSet @Inject constructor(
      */
     fun actionRanInTurn(): Boolean =
         actionExecutedThisTurn || (toolCalledInThisTurn && !terminalToolIsNoAction)
+
+    /**
+     * True when this turn may have deleted something the user asked to forget (#3040). Only run_intent has actions that
+     * delete (a saved date, a list item): a search_memory or a weather look-up does not make "I've forgotten it" true.
+     */
+    fun deletionMayHaveRunInTurn(): Boolean = actionRanInTurn() && "run_intent" in turnToolNames
     fun lastToolName(): String? = lastToolName
     fun lastToolRequest(): String? = lastToolRequest
     fun lastToolResult(): String? = lastToolResult

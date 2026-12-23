@@ -215,7 +215,7 @@ All sections are conditionally included — omitted entirely if no results meet 
   1. **Orphan pass** — deletes episodic memories whose conversation no longer exists, with their vectors. The daily archive clean-up runs this pass too.
   2. **TTL pass** — deletes episodic memories where both `createdAt` and `lastAccessedAt` are older than 30 days. Accessing a memory resets `lastAccessedAt`, keeping it alive past the 30-day TTL.
   3. **LRU overflow pass** — if count still exceeds 500 after TTL pass, evicts the least-recently-accessed entries (ordered by `lastAccessedAt ASC`). `lastAccessedAt` is updated on every RAG retrieval, so frequently recalled memories survive overflow eviction.
-  - Core memories: no TTL, capped at 200 entries, evicted by `createdAt` order (core memories are considered permanent).
+  - Core memories: no TTL and no automatic eviction. Nothing prunes them; only the user deletes them (#2940, #1828 covers any future soft-limit prompt).
 - **Deleting a chat:** deleting a chat, or auto-deleting an archived chat past retention, removes its episodic memory rows in the same Room transaction as the chat. Their vectors live in a separate database, so they are removed after that commit, not in the same transaction; a failed vector delete leaves a stray vector, which is never recalled; nothing sweeps those yet (#2940). Core memories are kept, including core memories saved from the chat. Archiving or restoring a chat deletes nothing. Recall reads only episodic rows whose conversation still exists (#2941).
 
 #### 3.3.1 Core Memory Schema
@@ -439,8 +439,8 @@ Current deterministic slot-fill coverage in this sprint is:
 | `add_to_list` | `item`, `list_name` |
 | `make_call` | `contact` |
 | `save_memory` | `content` |
-| `forget_memory` | `query` (chat only; finds matching memories and asks; deletes nothing) |
-| `confirm_forget_memory` | `memory_ids` (set by the forget question, chat only; deletes the held memories after a yes) |
+| `forget_memory` | `query` (chat only; finds matching memories, chat summaries and messages, and a saved date with that label, and asks; deletes nothing) |
+| `confirm_forget_memory` | `memory_ids` (set by the forget question, chat only; deletes what the question showed after a yes) |
 | `create_list` | `list_name` |
 
 `add_to_list` has no implicit default shopping-list fallback in this slot contract.
